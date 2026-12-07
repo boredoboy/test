@@ -1,6 +1,6 @@
 # Положи этот файл сюда: .github/workflows/screen-demo.yml
 # Запуск: вкладка Actions -> "Windows Screen Demo" -> Run workflow
-# Результат: Artifacts -> demo-video (mp4 1920x1080, 16:9) + рендер png
+# Результат: Artifacts -> demo-video (demo-timelapse.mp4, demo-full.mp4 в 1920x1080 60fps, скрины, логи)
 
 name: Windows Screen Demo
 
@@ -9,70 +9,220 @@ on:
 
 jobs:
   demo:
-    runs-on: windows-2022   # у этого образа есть интерактивный рабочий стол
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      OUT: ${{ github.workspace }}\out
-
+    runs-on: windows-2022
+    timeout-minutes: 120
     steps:
-      # ---------------------------------------------------------------
-      - name: "1/8 Подготовка и общие функции"
+      - name: "Демо: запись 1080p60, программы, код, рендер"
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path $env:OUT | Out-Null
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
-          # Файл с функциями, подключаем его в каждом шаге
-          @'
-          function Log($m){ Write-Host "✅ [$(Get-Date -Format HH:mm:ss)] $m" }
-          Add-Type -AssemblyName System.Windows.Forms
-          Add-Type @"
-          using System; using System.Runtime.InteropServices;
-          public class Win {
-            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+          # ============================================================
+          #  НАСТРОЙКИ (можно менять)
+          # ============================================================
+          $FPS             = 60      # кадров в секунду
+          $INSTALL_BUDGET  = 40      # максимум минут на установку программ
+          $TIMELAPSE_SPEED = 8       # во сколько раз ускорять установку в короткой версии
+
+          $OUT = Join-Path $env:GITHUB_WORKSPACE 'out'
+          New-Item -ItemType Directory -Force -Path $OUT | Out-Null
+          $LOG = Join-Path $OUT 'progress.log'
+          Set-Content -Path $LOG -Value 'START' -Encoding UTF8
+          $T0 = Get-Date
+
+          function Log([string]$m, [string]$lvl = 'OK') {
+            $e = @{ OK = '✅'; RUN = '⏳'; WARN = '⚠️'; FAIL = '❌'; INFO = 'ℹ️' }[$lvl]
+            $t = '{0:hh\:mm\:ss}' -f ((Get-Date) - $T0)
+            Write-Host "$e [$t] $m"
+            Add-Content -Path $LOG -Value "[$t] [$lvl] $m" -Encoding UTF8
           }
-          "@
-          function Move-Mouse($x,$y,$steps=40){
-            $p=[System.Windows.Forms.Cursor]::Position
-            for($i=1;$i -le $steps;$i++){
-              [Win]::SetCursorPos([int]($p.X+($x-$p.X)*$i/$steps),[int]($p.Y+($y-$p.Y)*$i/$steps)) | Out-Null
-              Start-Sleep -Milliseconds 15
+
+          function Step([string]$name, [scriptblock]$sb) {
+            Log $name 'RUN'
+            try { . $sb; Log "$name -- готово" 'OK' }
+            catch { Log "$name -- ошибка: $($_.Exception.Message)" 'WARN' }
+          }
+
+          # ============================================================
+          #  Win32: мышь, окна, обои
+          # ============================================================
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public class W {
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int SystemParametersInfo(int action, int param, string value, int flags);
+            [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+          }
+          '@
+
+          $global:rnd      = New-Object System.Random
+          $global:placed   = New-Object 'System.Collections.Generic.HashSet[long]'
+          $global:keepPids = New-Object 'System.Collections.Generic.HashSet[int]'
+          $global:ff       = $null
+          $global:recStart = $null
+          $global:showStart = $null
+          $global:AppPath  = @{}
+          $SW = [W]::GetSystemMetrics(0)
+          $SH = [W]::GetSystemMetrics(1)
+
+          function Move-Mouse([int]$x, [int]$y, [int]$steps = 30) {
+            $p = [System.Windows.Forms.Cursor]::Position
+            for ($i = 1; $i -le $steps; $i++) {
+              [void][W]::SetCursorPos([int]($p.X + ($x - $p.X) * $i / $steps), [int]($p.Y + ($y - $p.Y) * $i / $steps))
+              Start-Sleep -Milliseconds 12
             }
           }
-          function Focus($title){ (New-Object -ComObject WScript.Shell).AppActivate($title) | Out-Null; Start-Sleep -Milliseconds 500 }
-          function Type-Text($t,$delay=25){
-            foreach($ch in $t.ToCharArray()){
-              if($ch -eq "`r"){ continue }
-              if($ch -eq "`n"){ [System.Windows.Forms.SendKeys]::SendWait("{ENTER}") }
-              else { [System.Windows.Forms.SendKeys]::SendWait([regex]::Replace([string]$ch,'[+^%~(){}\[\]]','{$0}')) }
+          function Click-At([int]$x, [int]$y) {
+            Move-Mouse $x $y 20
+            [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 60
+            [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+          }
+          function Type-Text([string]$t, [int]$delay = 25) {
+            foreach ($ch in $t.ToCharArray()) {
+              if ($ch -eq "`r") { continue }
+              if ($ch -eq "`n") { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}') }
+              else { [System.Windows.Forms.SendKeys]::SendWait([regex]::Replace([string]$ch, '[+^%~(){}\[\]]', '{$0}')) }
               Start-Sleep -Milliseconds $delay
             }
           }
-          '@ | Set-Content "$env:RUNNER_TEMP\helpers.ps1" -Encoding UTF8
-
-          . "$env:RUNNER_TEMP\helpers.ps1"
-          Log "Рабочая папка: $env:OUT"
-          Log "ОС: $((Get-CimInstance Win32_OperatingSystem).Caption)"
-
-      # ---------------------------------------------------------------
-      - name: "2/8 Ставим ffmpeg, Blender и VS Code"
-        run: |
-          . "$env:RUNNER_TEMP\helpers.ps1"
-          foreach($pkg in "ffmpeg","vscode","blender"){
-            Log "Устанавливаю $pkg ..."
-            choco install $pkg -y --no-progress --limit-output
-            if($LASTEXITCODE -ne 0){ throw "Не удалось установить $pkg" }
-            Log "$pkg установлен"
+          function Take-Shot([string]$name) {
+            try {
+              $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+              $bmp.Save((Join-Path $OUT "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+              $g.Dispose(); $bmp.Dispose()
+            } catch { Log "Скриншот $name не получился: $($_.Exception.Message)" 'WARN' }
           }
 
-      # ---------------------------------------------------------------
-      - name: "3/8 Разрешение экрана 1920x1080"
-        continue-on-error: true   # если драйвер не даст, видео всё равно будет 1920x1080 через масштабирование
-        run: |
-          . "$env:RUNNER_TEMP\helpers.ps1"
-          Add-Type @"
-          using System; using System.Runtime.InteropServices;
+          # Раскидать все новые окна по экрану в случайные места
+          $skipNames = 'explorer','ApplicationFrameHost','TextInputHost','SearchHost','SearchApp','ShellExperienceHost','StartMenuExperienceHost','SystemSettings','ffmpeg','dwm','LockApp'
+          function Place-Windows {
+            Get-Process | Where-Object {
+              $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -and ($skipNames -notcontains $_.ProcessName) -and (-not $global:keepPids.Contains($_.Id))
+            } | ForEach-Object {
+              $hnd = [long]$_.MainWindowHandle
+              if ($global:placed.Add($hnd)) {
+                $w = $global:rnd.Next(620, 980); $ht = $global:rnd.Next(400, 620)
+                $x = $global:rnd.Next(0, [Math]::Max(1, $SW - $w)); $y = $global:rnd.Next(0, [Math]::Max(1, $SH - $ht - 50))
+                [void][W]::ShowWindow([IntPtr]$hnd, 9)
+                [void][W]::MoveWindow([IntPtr]$hnd, $x, $y, $w, $ht, $true)
+              }
+            }
+          }
+
+          # Запустить окно pwsh со скриптом и поставить его на место
+          function Start-Helper([string]$file, [int]$x, [int]$y, [int]$w, [int]$h) {
+            $p = Start-Process pwsh -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file) -PassThru
+            [void]$global:keepPids.Add($p.Id)
+            $t = 0
+            while ($p.MainWindowHandle -eq 0 -and $t -lt 24) { Start-Sleep -Milliseconds 500; $p.Refresh(); $t++ }
+            if ($p.MainWindowHandle -ne 0) { [void][W]::MoveWindow($p.MainWindowHandle, $x, $y, $w, $h, $true) }
+            return $p
+          }
+
+          function Find-App([string[]]$lnk, [string]$exe) {
+            $roots = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:PUBLIC\Desktop", [Environment]::GetFolderPath('Desktop'))
+            foreach ($pat in $lnk) {
+              $f = Get-ChildItem -Path $roots -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue |
+                   Where-Object { $_.BaseName -like "*$pat*" -and $_.BaseName -notmatch 'Uninstall|Remove|Docs|Manual|Help' } | Select-Object -First 1
+              if ($f) { return $f.FullName }
+            }
+            if ($exe) {
+              foreach ($r in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA, $env:APPDATA)) {
+                if (-not $r -or -not (Test-Path $r)) { continue }
+                $f = Get-ChildItem -Path $r -Filter $exe -Recurse -Depth 4 -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($f) { return $f.FullName }
+              }
+            }
+            return $null
+          }
+
+          function Add-DesktopShortcut([string]$title, [string]$target) {
+            try {
+              $d = [Environment]::GetFolderPath('Desktop')
+              if ($target -like '*.lnk') { Copy-Item $target (Join-Path $d "$title.lnk") -Force }
+              else {
+                $ws = New-Object -ComObject WScript.Shell
+                $s = $ws.CreateShortcut((Join-Path $d "$title.lnk")); $s.TargetPath = $target; $s.Save()
+              }
+            } catch { }
+          }
+
+          # ============================================================
+          #  Список программ: id в Chocolatey, название, как искать ярлык, exe, запускать ли
+          # ============================================================
+          $APPS = @(
+            @{ id='telegram';          t='Telegram';        lnk=@('Telegram');           exe='Telegram.exe';       run=$true  },
+            @{ id='discord';           t='Discord';         lnk=@('Discord');            exe='Discord.exe';        run=$true  },
+            @{ id='steam-client';      t='Steam';           lnk=@('Steam');              exe='steam.exe';          run=$true  },
+            @{ id='7zip';              t='7-Zip';           lnk=@('7-Zip File Manager'); exe='7zFM.exe';           run=$true  },
+            @{ id='notepadplusplus';   t='Notepad++';       lnk=@('Notepad++');          exe='notepad++.exe';      run=$true  },
+            @{ id='vlc';               t='VLC';             lnk=@('VLC media player');   exe='vlc.exe';            run=$true  },
+            @{ id='firefox';           t='Firefox';         lnk=@('Firefox');            exe='firefox.exe';        run=$true; url='https://github.com' },
+            @{ id='brave';             t='Brave';           lnk=@('Brave');              exe='brave.exe';          run=$true; url='https://www.wikipedia.org' },
+            @{ id='whatsapp';          t='WhatsApp';        lnk=@('WhatsApp');           exe='WhatsApp.exe';       run=$true  },
+            @{ id='zoom';              t='Zoom';            lnk=@('Zoom');               exe='Zoom.exe';           run=$true  },
+            @{ id='slack';             t='Slack';           lnk=@('Slack');              exe='slack.exe';          run=$true  },
+            @{ id='epicgameslauncher'; t='Epic Games';      lnk=@('Epic Games Launcher'); exe='EpicGamesLauncher.exe'; run=$true },
+            @{ id='qbittorrent';       t='qBittorrent';     lnk=@('qBittorrent');        exe='qbittorrent.exe';    run=$true  },
+            @{ id='putty';             t='PuTTY';           lnk=@('PuTTY');              exe='putty.exe';          run=$true  },
+            @{ id='winscp';            t='WinSCP';          lnk=@('WinSCP');             exe='WinSCP.exe';         run=$true  },
+            @{ id='filezilla';         t='FileZilla';       lnk=@('FileZilla');          exe='filezilla.exe';      run=$true  },
+            @{ id='sublimetext4';      t='Sublime Text';    lnk=@('Sublime Text');       exe='sublime_text.exe';   run=$true  },
+            @{ id='git';               t='Git';             lnk=@('Git Bash');           exe='git-bash.exe';       run=$true  },
+            @{ id='python';            t='Python';          lnk=@();                     exe='';                   run=$false },
+            @{ id='nodejs';            t='Node.js';         lnk=@();                     exe='';                   run=$false },
+            @{ id='vscode';            t='VS Code';         lnk=@('Visual Studio Code'); exe='Code.exe';           run=$false },
+            @{ id='postman';           t='Postman';         lnk=@('Postman');            exe='Postman.exe';        run=$true  },
+            @{ id='everything';        t='Everything';      lnk=@('Everything');         exe='Everything.exe';     run=$true  },
+            @{ id='sharex';            t='ShareX';          lnk=@('ShareX');             exe='ShareX.exe';         run=$true  },
+            @{ id='anydesk';           t='AnyDesk';         lnk=@('AnyDesk');            exe='AnyDesk.exe';        run=$true  },
+            @{ id='winrar';            t='WinRAR';          lnk=@('WinRAR');             exe='WinRAR.exe';         run=$true  },
+            @{ id='audacity';          t='Audacity';        lnk=@('Audacity');           exe='audacity.exe';       run=$true  },
+            @{ id='handbrake';         t='HandBrake';       lnk=@('HandBrake');          exe='HandBrake.exe';      run=$true  },
+            @{ id='paint.net';         t='Paint.NET';       lnk=@('paint.net');          exe='paintdotnet.exe';    run=$true  },
+            @{ id='obs-studio';        t='OBS Studio';      lnk=@('OBS Studio');         exe='obs64.exe';          run=$false },
+            @{ id='inkscape';          t='Inkscape';        lnk=@('Inkscape');           exe='inkscape.exe';       run=$true  },
+            @{ id='krita';             t='Krita';           lnk=@('Krita');              exe='krita.exe';          run=$true  },
+            @{ id='gimp';              t='GIMP';            lnk=@('GIMP');               exe='';                   run=$true  },
+            @{ id='blender';           t='Blender';         lnk=@();                     exe='';                   run=$false }
+          )
+
+          $ok  = New-Object System.Collections.Generic.List[string]
+          $bad = New-Object System.Collections.Generic.List[string]
+          $choco = 'choco'
+          $raw = Join-Path $OUT 'raw.mkv'
+          $ffexe = $null
+          $ffprobe = $null
+
+          try {
+            Log "Старт. GitHub Actions, Windows. Экран сейчас: ${SW}x${SH}" 'INFO'
+
+            # ----------------------------------------------------------
+            #  0. Подготовка: питание, разрешение, обои
+            # ----------------------------------------------------------
+            Step 'Отключаю сон и заставку' {
+              powercfg /change monitor-timeout-ac 0 | Out-Null
+              powercfg /change standby-timeout-ac 0 | Out-Null
+              Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name ScreenSaveActive -Value 0 -ErrorAction SilentlyContinue
+            }
+
+            Step 'Ставлю экран 1920x1080' {
+              Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
           [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
           public struct DEVMODE {
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName;
@@ -86,126 +236,480 @@ jobs:
                        dmPanningWidth, dmPanningHeight;
           }
           public class Res {
-            [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern bool EnumDisplaySettings(string d,int m,ref DEVMODE dm);
-            [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern int ChangeDisplaySettings(ref DEVMODE dm,int f);
+            [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern bool EnumDisplaySettings(string d, int m, ref DEVMODE dm);
+            [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern int ChangeDisplaySettings(ref DEVMODE dm, int f);
           }
-          "@
-          $dm = New-Object DEVMODE
-          $dm.dmSize = [Runtime.InteropServices.Marshal]::SizeOf($dm)
-          [Res]::EnumDisplaySettings($null,-1,[ref]$dm) | Out-Null
-          Log "Сейчас: $($dm.dmPelsWidth)x$($dm.dmPelsHeight)"
-          $dm.dmPelsWidth = 1920; $dm.dmPelsHeight = 1080; $dm.dmFields = 0x180000
-          $r = [Res]::ChangeDisplaySettings([ref]$dm,0)
-          Start-Sleep 3
-          Add-Type -AssemblyName System.Windows.Forms
-          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          Log "Результат (код $r): $($b.Width)x$($b.Height)"
-
-      # ---------------------------------------------------------------
-      - name: "4/8 Запускаю запись экрана"
-        run: |
-          . "$env:RUNNER_TEMP\helpers.ps1"
-          $ff = "C:\ProgramData\chocolatey\bin\ffmpeg.exe"
-          $args = '-y -f gdigrab -framerate 20 -draw_mouse 1 -i desktop ' +
-                  '-vf "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2" ' +
-                  '-c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p "' + "$env:OUT\raw.mkv" + '"'
-          Start-Process $ff -ArgumentList $args -WindowStyle Hidden -RedirectStandardError "$env:OUT\ffmpeg.log"
-          Start-Sleep 4
-          if(-not (Get-Process ffmpeg -ErrorAction SilentlyContinue)){ Get-Content "$env:OUT\ffmpeg.log"; throw "ffmpeg не запустился" }
-          Log "Запись идёт (ffmpeg работает)"
-
-      # ---------------------------------------------------------------
-      - name: "5/8 Пишу код в блокноте"
-        run: |
-          . "$env:RUNNER_TEMP\helpers.ps1"
-
-          $code = @'
-          import bpy, math
-          bpy.ops.wm.read_factory_settings(use_empty=True)
-          bpy.ops.mesh.primitive_monkey_add(size=2)
-          bpy.ops.object.shade_smooth()
-          bpy.ops.object.light_add(type="SUN", location=(4, -4, 6))
-          bpy.ops.object.camera_add(location=(5, -5, 3), rotation=(math.radians(65), 0, math.radians(45)))
-          bpy.context.scene.camera = bpy.context.object
-          s = bpy.context.scene
-          s.render.engine = "CYCLES"
-          s.cycles.samples = 24
-          s.render.resolution_x = 960
-          s.render.resolution_y = 540
-          s.render.filepath = r"__PNG__"
-          bpy.ops.render.render(write_still=True)
           '@
-          $png = "$env:OUT\render.png"
-          $code = $code.Replace("__PNG__", $png)
-          # настоящий файл создаём напрямую (надёжнее), а в блокноте показываем набор кода
-          Set-Content "$env:OUT\scene.py" $code -Encoding UTF8
-          Log "scene.py сохранён"
+              $dm = New-Object DEVMODE
+              $dm.dmSize = [Runtime.InteropServices.Marshal]::SizeOf($dm)
+              [void][Res]::EnumDisplaySettings($null, -1, [ref]$dm)
+              Log "Разрешение сейчас: $($dm.dmPelsWidth)x$($dm.dmPelsHeight)" 'INFO'
+              if ($dm.dmPelsWidth -ne 1920 -or $dm.dmPelsHeight -ne 1080) {
+                $dm.dmPelsWidth = 1920; $dm.dmPelsHeight = 1080; $dm.dmFields = 0x180000
+                $r = [Res]::ChangeDisplaySettings([ref]$dm, 0)
+                Start-Sleep 3
+                Log "ChangeDisplaySettings вернул код $r" 'INFO'
+              }
+              $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $global:SW = $b.Width; $global:SH = $b.Height
+              Log "Итоговое разрешение: $($b.Width)x$($b.Height)" 'INFO'
+            }
+            $SW = [W]::GetSystemMetrics(0); $SH = [W]::GetSystemMetrics(1)
 
-          $np = Start-Process notepad -PassThru
-          Start-Sleep 3
-          Focus "Notepad"
-          Move-Mouse 600 400
-          Type-Text $code 20
-          Log "Код набран в блокноте"
-          Start-Sleep 2
-          Stop-Process -Name notepad -Force -ErrorAction SilentlyContinue
+            Step 'Рисую и ставлю обои' {
+              $wp = Join-Path $OUT 'wallpaper.png'
+              $bmp = New-Object System.Drawing.Bitmap 1920, 1080
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $rect = [System.Drawing.Rectangle]::new(0, 0, 1920, 1080)
+              $br = [System.Drawing.Drawing2D.LinearGradientBrush]::new($rect, [System.Drawing.Color]::FromArgb(255, 25, 10, 70), [System.Drawing.Color]::FromArgb(255, 0, 130, 170), [single]45)
+              $g.FillRectangle($br, 0, 0, 1920, 1080)
+              $font = New-Object System.Drawing.Font 'Segoe UI', 54, ([System.Drawing.FontStyle]::Bold)
+              $g.DrawString('GitHub Actions  |  Windows demo', $font, [System.Drawing.Brushes]::White, 520, 470)
+              $g.Dispose(); $bmp.Save($wp, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+              [void][W]::SystemParametersInfo(20, 0, $wp, 3)
+            }
 
-      # ---------------------------------------------------------------
-      - name: "6/8 Открываю код в VS Code"
-        run: |
-          . "$env:RUNNER_TEMP\helpers.ps1"
-          $code = "C:\Program Files\Microsoft VS Code\Code.exe"
-          Start-Process $code -ArgumentList "--new-window `"$env:OUT\scene.py`"","--disable-workspace-trust"
-          Start-Sleep 12
-          Move-Mouse 900 500
-          Log "VS Code открыт со скриптом"
-          Start-Sleep 5
+            # ----------------------------------------------------------
+            #  1. ПЕРВЫМ ДЕЛОМ: скачиваем ffmpeg и запускаем запись 1080p 60 fps
+            # ----------------------------------------------------------
+            Log 'Скачиваю программу записи экрана (ffmpeg)...' 'RUN'
+            Write-Host '::group::choco install ffmpeg'
+            & $choco install ffmpeg -y --no-progress --limit-output --ignore-checksums
+            Write-Host '::endgroup::'
+            $ffexe = Join-Path $env:ChocolateyInstall 'bin\ffmpeg.exe'
+            $ffprobe = Join-Path $env:ChocolateyInstall 'bin\ffprobe.exe'
+            if (-not (Test-Path $ffexe)) { $ffexe = (Get-Command ffmpeg -ErrorAction Stop).Source; $ffprobe = (Get-Command ffprobe -ErrorAction SilentlyContinue).Source }
+            Log "ffmpeg готов: $ffexe" 'OK'
 
-      # ---------------------------------------------------------------
-      - name: "7/8 Рендер в Blender и показ результата"
-        run: |
-          . "$env:RUNNER_TEMP\helpers.ps1"
-          $blender = (Get-ChildItem "C:\Program Files\Blender Foundation" -Recurse -Filter blender.exe | Select-Object -First 1).FullName
-          Log "Blender: $blender"
+            $vf ="scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p,fps=$FPS"
+            $ffArgs = "-y -hide_banner -loglevel error -f gdigrab -framerate $FPS -draw_mouse 1 -i desktop -vf `"$vf`" -c:v libx264 -preset ultrafast -crf 26 -g 120 `"$raw`""
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $ffexe
+            $psi.Arguments = $ffArgs
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $global:ff = [System.Diagnostics.Process]::Start($psi)
+            $global:recStart = Get-Date
+            Start-Sleep 3
+            if ($global:ff.HasExited) {
+              Log ('ffmpeg сразу закрылся: ' + $global:ff.StandardError.ReadToEnd()) 'FAIL'
+            } else {
+              Log "ЗАПИСЬ ЭКРАНА ИДЁТ: 1920x1080, $FPS кадров/с, 16:9" 'OK'
+            }
 
-          # окно с логом рендера, чтобы оно было видно на видео
-          $p = Start-Process pwsh -PassThru -ArgumentList "-NoExit","-Command","& '$blender' -b -P '$env:OUT\scene.py' | Tee-Object '$env:OUT\blender.log'"
-          $t = 0
-          while(-not (Test-Path "$env:OUT\render.png") -and $t -lt 300){ Start-Sleep 5; $t += 5; Log "Рендер идёт... ${t}с" }
-          if(-not (Test-Path "$env:OUT\render.png")){ Get-Content "$env:OUT\blender.log" -ErrorAction SilentlyContinue; throw "Рендер не создался" }
-          Start-Sleep 3
-          Log "Рендер готов"
+            # ----------------------------------------------------------
+            #  2. Живые окна на экране: лог, монитор, матрица
+            # ----------------------------------------------------------
+            Step 'Открываю окна: живой лог, монитор системы, матрица' {
+              $logWin = @'
+          $Host.UI.RawUI.WindowTitle = 'LIVE LOG'
+          Write-Host '=== LIVE PROGRESS ===' -ForegroundColor Cyan
+          Get-Content -Path '__LOG__' -Wait -Tail 60 -Encoding UTF8 | ForEach-Object {
+            if ($_ -match '\[OK\]') { Write-Host $_ -ForegroundColor Green }
+            elseif ($_ -match '\[FAIL\]') { Write-Host $_ -ForegroundColor Red }
+            elseif ($_ -match '\[WARN\]') { Write-Host $_ -ForegroundColor Yellow }
+            elseif ($_ -match '\[RUN\]') { Write-Host $_ -ForegroundColor Cyan }
+            else { Write-Host $_ -ForegroundColor Gray }
+          }
+          '@
+              $monWin = @'
+          $Host.UI.RawUI.WindowTitle = 'SYSTEM MONITOR'
+          $blk = [string][char]0x2588
+          function Bar($pct) { $n = [int]([math]::Min(40, [math]::Max(0, $pct / 100 * 40))); return ($blk * $n) + ('.' * (40 - $n)) }
+          while ($true) {
+            $cpu = 0
+            try { $cpu = [math]::Round((Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction Stop).CounterSamples[0].CookedValue, 0) } catch { }
+            $os = Get-CimInstance Win32_OperatingSystem
+            $tot = $os.TotalVisibleMemorySize / 1MB; $free = $os.FreePhysicalMemory / 1MB
+            $ramPct = [math]::Round(($tot - $free) / $tot * 100, 0)
+            $d = Get-PSDrive C
+            $dPct = [math]::Round($d.Used / ($d.Used + $d.Free) * 100, 0)
+            Clear-Host
+            Write-Host ' SYSTEM MONITOR' -ForegroundColor Cyan
+            Write-Host ''
+            Write-Host (' CPU  [' + (Bar $cpu) + '] ' + $cpu + '%') -ForegroundColor Green
+            Write-Host (' RAM  [' + (Bar $ramPct) + '] ' + $ramPct + '%  (' + [math]::Round($tot - $free, 1) + ' / ' + [math]::Round($tot, 1) + ' GB)') -ForegroundColor Yellow
+            Write-Host (' DISK [' + (Bar $dPct) + '] ' + $dPct + '%  free ' + [math]::Round($d.Free / 1GB, 1) + ' GB') -ForegroundColor Magenta
+            Write-Host ''
+            Write-Host (' processes: ' + (Get-Process).Count) -ForegroundColor Gray
+            Write-Host (' time: ' + (Get-Date -Format 'HH:mm:ss')) -ForegroundColor Gray
+            Start-Sleep -Milliseconds 500
+          }
+          '@
+              $matrix = @'
+          $Host.UI.RawUI.WindowTitle = 'MATRIX'
+          $r = New-Object System.Random
+          $chars = '01abcdefghijklmnopqrstuvwxyz#$%&*@'.ToCharArray()
+          Clear-Host
+          $w = [Console]::WindowWidth
+          while ($true) {
+            $line = -join (1..($w - 1) | ForEach-Object { if ($r.Next(0, 4) -eq 0) { $chars[$r.Next(0, $chars.Length)] } else { ' ' } })
+            Write-Host $line -ForegroundColor Green
+            Start-Sleep -Milliseconds 45
+          }
+          '@
+              $f1 = Join-Path $OUT 'w-log.ps1';    Set-Content $f1 $logWin.Replace('__LOG__', $LOG) -Encoding UTF8
+              $f2 = Join-Path $OUT 'w-monitor.ps1'; Set-Content $f2 $monWin -Encoding UTF8
+              $f3 = Join-Path $OUT 'w-matrix.ps1';  Set-Content $f3 $matrix -Encoding UTF8
+              [void](Start-Helper $f1 ($SW - 880) 10 870 600)
+              [void](Start-Helper $f2 ($SW - 880) 620 870 330)
+              [void](Start-Helper $f3 10 ($SH - 420) 700 380)
+            }
 
-          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          Start-Process mspaint "$env:OUT\render.png"
-          Start-Sleep 8
-          Move-Mouse 1000 600
-          Log "Результат показан в Paint"
-          Start-Sleep 5
+            # ----------------------------------------------------------
+            #  3. Качаем и ставим кучу программ
+            # ----------------------------------------------------------
+            $n = $APPS.Count; $i = 0; $instStart = Get-Date
+            Log "Начинаю установку программ: $n штук" 'INFO'
+            foreach ($a in $APPS) {
+              $i++
+              if (((Get-Date) - $instStart).TotalMinutes -gt $INSTALL_BUDGET) {
+                Log "[$i/$n] $($a.t) пропущен: вышел лимит времени ($INSTALL_BUDGET мин)" 'WARN'
+                $bad.Add("$($a.t) (пропущено)"); continue
+              }
+              Log "[$i/$n] Скачиваю и ставлю $($a.t)..." 'RUN'
+              Write-Host "::group::choco install $($a.id)"
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              & $choco install $a.id -y --no-progress --limit-output --ignore-checksums --execution-timeout=240
+              $code = $LASTEXITCODE
+              Write-Host '::endgroup::'
+              if ($code -in 0, 1641, 3010) {
+                $pth = $null
+                if ($a.lnk.Count -gt 0 -or $a.exe) { $pth = Find-App $a.lnk $a.exe }
+                if ($pth) { $global:AppPath[$a.id] = $pth; Add-DesktopShortcut $a.t $pth }
+                Log "[$i/$n] $($a.t) установлен за $([int]$sw.Elapsed.TotalSeconds) c" 'OK'
+                $ok.Add($a.t)
+              } else {
+                Log "[$i/$n] $($a.t) не установился (код $code), иду дальше" 'FAIL'
+                $bad.Add($a.t)
+              }
+            }
+            Log "Установка закончена: успешно $($ok.Count) из $n" 'OK'
+            Take-Shot 'shot-1-installed'
 
-      # ---------------------------------------------------------------
-      - name: "8/8 Останавливаю запись и собираю mp4 1920x1080"
-        if: always()
-        run: |
-          . "$env:RUNNER_TEMP\helpers.ps1"
-          Stop-Process -Name ffmpeg -Force -ErrorAction SilentlyContinue
-          Start-Sleep 3
-          if(Test-Path "$env:OUT\raw.mkv"){
-            & "C:\ProgramData\chocolatey\bin\ffmpeg.exe" -y -i "$env:OUT\raw.mkv" -c:v libx264 -preset veryfast -crf 20 `
-              -vf "scale=1920:1080,setsar=1" -pix_fmt yuv420p -movflags +faststart "$env:OUT\demo.mp4"
-            Remove-Item "$env:OUT\raw.mkv"
-            Log "Видео готово: $((Get-Item "$env:OUT\demo.mp4").Length / 1MB) МБ"
-          } else { Write-Host "⚠️ raw.mkv не найден" }
+            # ----------------------------------------------------------
+            #  4. Засираем рабочий стол файлами и папками
+            # ----------------------------------------------------------
+            Step 'Засираю рабочий стол папками и файлами' {
+              $d = [Environment]::GetFolderPath('Desktop')
+              $words = 'homework','memes','games','FINAL','new_project','do_not_open','cheats','anime','music','photos','backup','test','misc','stuff','trash','downloads','unity','mods','school','secret','vibecode','todo','notes','report','video'
+              $exts  = '.txt','.md','.py','.log','.json','.csv','.js','.html'
+              for ($k = 1; $k -le 130; $k++) {
+                $w = $words[$global:rnd.Next(0, $words.Count)]
+                if ($k % 3 -eq 0) { New-Item -ItemType Directory -Force -Path (Join-Path $d "$w ($k)") | Out-Null }
+                else { Set-Content -Path (Join-Path $d "$w`_$k$($exts[$global:rnd.Next(0, $exts.Count)])") -Value "file $k" }
+                Start-Sleep -Milliseconds 60
+              }
+            }
+            Take-Shot 'shot-2-desktop-mess'
 
-      # ---------------------------------------------------------------
+            # ----------------------------------------------------------
+            #  5. Показ: пишем код, открываем редактор, запускаем, рендерим
+            # ----------------------------------------------------------
+            $global:showStart = ((Get-Date) - $global:recStart).TotalSeconds
+            Log 'Начинается основная часть показа' 'INFO'
+
+            $helloPy = Join-Path $OUT 'hello.py'
+            $scenePy = Join-Path $OUT 'scene.py'
+            $png     = Join-Path $OUT 'render.png'
+
+            Step 'Пишу код: Python-скрипт и сцена для Blender' {
+              @'
+          import platform, time, math, os, datetime
+
+          print("=" * 60)
+          print("  GitHub Actions + Windows demo")
+          print("=" * 60)
+          print("Python :", platform.python_version())
+          print("OS     :", platform.platform())
+          print("CPU    :", os.cpu_count(), "cores")
+          print("Time   :", datetime.datetime.now().strftime("%H:%M:%S"))
+          print()
+
+          for i in range(0, 101, 5):
+              bar = "#" * (i // 5) + "." * (20 - i // 5)
+              print(f"\rcompiling [{bar}] {i:3d}%", end="", flush=True)
+              time.sleep(0.12)
+          print("\n")
+
+          chars = " .:-=+*#%@"
+          for y in range(-12, 13):
+              row = ""
+              for x in range(-40, 21):
+                  c = complex(x / 20, y / 10)
+                  z = 0
+                  n = 0
+                  while abs(z) <= 2 and n < 30:
+                      z = z * z + c
+                      n += 1
+                  row += chars[min(n // 3, 9)]
+              print(row)
+              time.sleep(0.05)
+
+          primes = [n for n in range(2, 200) if all(n % d for d in range(2, int(math.sqrt(n)) + 1))]
+          print("\nprimes:", primes[:20])
+          print("DONE")
+          '@ | Set-Content -Path $helloPy -Encoding UTF8
+
+              @'
+          import bpy, math
+
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          scn = bpy.context.scene
+
+          # floor
+          bpy.ops.mesh.primitive_plane_add(size=16, location=(0, 0, -1))
+          floor = bpy.context.object
+          fm = bpy.data.materials.new("floor")
+          fm.use_nodes = True
+          fb = fm.node_tree.nodes["Principled BSDF"]
+          fb.inputs["Base Color"].default_value = (0.06, 0.06, 0.09, 1)
+          fb.inputs["Roughness"].default_value = 0.2
+          floor.data.materials.append(fm)
+
+          # gold monkey
+          bpy.ops.mesh.primitive_monkey_add(size=2, location=(0, 0, 0.2))
+          m = bpy.context.object
+          bpy.ops.object.shade_smooth()
+          sub = m.modifiers.new("sub", "SUBSURF")
+          sub.levels = 2
+          gm = bpy.data.materials.new("gold")
+          gm.use_nodes = True
+          gb = gm.node_tree.nodes["Principled BSDF"]
+          gb.inputs["Base Color"].default_value = (1.0, 0.65, 0.12, 1)
+          gb.inputs["Metallic"].default_value = 1.0
+          gb.inputs["Roughness"].default_value = 0.22
+          m.data.materials.append(gm)
+          m.rotation_euler = (0, 0, math.radians(-25))
+
+          # lights
+          bpy.ops.object.light_add(type="AREA", location=(3, -3, 5))
+          bpy.context.object.data.energy = 900
+          bpy.context.object.data.size = 4
+          bpy.ops.object.light_add(type="POINT", location=(-4, -2, 2))
+          bpy.context.object.data.energy = 700
+          bpy.context.object.data.color = (0.2, 0.4, 1.0)
+
+          # camera
+          bpy.ops.object.camera_add(location=(4.5, -6.5, 2.6))
+          cam = bpy.context.object
+          con = cam.constraints.new("TRACK_TO")
+          con.target = m
+          con.track_axis = "TRACK_NEGATIVE_Z"
+          con.up_axis = "UP_Y"
+          scn.camera = cam
+
+          # world
+          scn.world = bpy.data.worlds.new("w")
+          scn.world.use_nodes = True
+          scn.world.node_tree.nodes["Background"].inputs[0].default_value = (0.02, 0.02, 0.04, 1)
+
+          # render
+          scn.render.engine = "CYCLES"
+          scn.cycles.device = "CPU"
+          scn.cycles.samples = 40
+          scn.cycles.use_denoising = True
+          scn.render.resolution_x = 1280
+          scn.render.resolution_y = 720
+          scn.render.filepath = r"__PNG__"
+          scn.render.image_settings.file_format = "PNG"
+          bpy.ops.render.render(write_still=True)
+          print("RENDER FINISHED")
+          '@.Replace('__PNG__', $png) | Set-Content -Path $scenePy -Encoding UTF8
+            }
+
+            Step 'Набираю код по буквам в отдельном окне' {
+              $tw = @'
+          $Host.UI.RawUI.WindowTitle = 'CODE WRITER'
+          $code = Get-Content -Path '__FILE__' -Raw
+          foreach ($ch in $code.ToCharArray()) { Write-Host -NoNewline $ch -ForegroundColor Cyan; Start-Sleep -Milliseconds 9 }
+          Start-Sleep 600
+          '@
+              $f = Join-Path $OUT 'w-writer.ps1'
+              Set-Content $f $tw.Replace('__FILE__', $scenePy) -Encoding UTF8
+              $pw = Start-Helper $f 10 10 1000 700
+              Start-Sleep 22
+              Stop-Process -Id $pw.Id -Force -ErrorAction SilentlyContinue
+            }
+
+            Step 'Блокнот: печатаю код руками' {
+              $np = Start-Process notepad -PassThru
+              [void]$global:keepPids.Add($np.Id)
+              Start-Sleep 3
+              $np.Refresh()
+              if ($np.MainWindowHandle -ne 0) {
+                [void][W]::MoveWindow($np.MainWindowHandle, 60, 60, 900, 600, $true)
+                [void][W]::SetForegroundWindow($np.MainWindowHandle)
+                Click-At 500 350
+                $snippet = @'
+          # vibecoding session
+          import bpy
+
+          def make_scene():
+              bpy.ops.mesh.primitive_monkey_add()
+              print("scene ready")
+
+          make_scene()
+          '@
+                Type-Text $snippet 25
+                Start-Sleep 2
+              } else { Log 'Окно блокнота не появилось' 'WARN' }
+              Take-Shot 'shot-3-notepad'
+              Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+            }
+
+            Step 'Открываю код в VS Code' {
+              $codeExe = @("$env:ProgramFiles\Microsoft VS Code\Code.exe", "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+              if ($codeExe) {
+                Start-Process $codeExe -ArgumentList @('--new-window', "`"$helloPy`"", '--disable-workspace-trust', '--disable-gpu')
+                Start-Sleep 12
+                Move-Mouse 700 400 40
+                Take-Shot 'shot-4-vscode'
+              } else { Log 'VS Code не найден' 'WARN' }
+            }
+
+            Step 'Запускаю Python-скрипт в окне' {
+              $py = (Get-ChildItem 'C:\Python3*' -Filter python.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+              if (-not $py) { $py = (Get-Command python -ErrorAction SilentlyContinue).Source }
+              if ($py) {
+                $pf = Join-Path $OUT 'w-python.ps1'
+                Set-Content $pf ("`$Host.UI.RawUI.WindowTitle = 'PYTHON'`n& '$py' '$helloPy'`nStart-Sleep 600") -Encoding UTF8
+                [void](Start-Helper $pf 400 80 900 700)
+                Start-Sleep 20
+              } else { Log 'Python не найден' 'WARN' }
+            }
+
+            Step 'Blender: рендер сцены' {
+              $blender = Get-ChildItem 'C:\Program Files\Blender Foundation' -Recurse -Filter blender.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+              if (-not $blender) { throw 'blender.exe не найден' }
+              Log "Blender: $blender" 'INFO'
+              $rs = @'
+          $Host.UI.RawUI.WindowTitle = 'BLENDER RENDER'
+          & '__BL__' -b -P '__SC__' 2>&1 | Tee-Object -FilePath '__LG__'
+          Start-Sleep 600
+          '@
+              $rf = Join-Path $OUT 'w-render.ps1'
+              Set-Content $rf $rs.Replace('__BL__', $blender).Replace('__SC__', $scenePy).Replace('__LG__', (Join-Path $OUT 'blender.log')) -Encoding UTF8
+              [void](Start-Helper $rf 120 140 1000 640)
+              $t = 0
+              while (-not (Test-Path $png) -and $t -lt 600) { Start-Sleep 10; $t += 10; Log "Blender рендерит... ${t} c" 'RUN' }
+              if (-not (Test-Path $png)) { throw 'render.png не появился' }
+              Start-Sleep 4
+              Log 'Рендер готов' 'OK'
+              Start-Process mspaint -ArgumentList "`"$png`""
+              Start-Sleep 8
+              Take-Shot 'shot-5-render'
+              Start-Sleep 5
+            }
+
+            # ----------------------------------------------------------
+            #  6. Финал: запускаем все программы разом, окна по всему экрану
+            # ----------------------------------------------------------
+            Step 'Запускаю все установленные программы' {
+              foreach ($a in $APPS) {
+                if (-not $a.run) { continue }
+                $pth = $global:AppPath[$a.id]
+                if (-not $pth) { continue }
+                try {
+                  if ($a.url -and $pth -notlike '*.lnk') { Start-Process $pth -ArgumentList $a.url }
+                  else { Start-Process $pth }
+                  Log "Запустил $($a.t)" 'OK'
+                } catch { Log "$($a.t) не запустился: $($_.Exception.Message)" 'WARN' }
+                Start-Sleep -Milliseconds 1500
+                Place-Windows
+                $mx = $global:rnd.Next(100, $SW - 100); $my = $global:rnd.Next(100, $SH - 100)
+                Move-Mouse $mx $my 18
+              }
+            }
+
+            Step 'Системные окна и браузер' {
+              $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+              if (Test-Path $chrome) { Start-Process $chrome -ArgumentList @('--new-window', '--no-first-run', 'https://github.com/trending') }
+              else { Start-Process msedge -ArgumentList 'https://github.com/trending' -ErrorAction SilentlyContinue }
+              foreach ($tool in 'calc', 'taskmgr', 'resmon', 'charmap', 'winver', 'mspaint') {
+                try { Start-Process $tool } catch { }
+                Start-Sleep -Milliseconds 800
+              }
+              try { Start-Process explorer.exe -ArgumentList 'C:\' } catch { }
+              Start-Sleep 2
+            }
+
+            Step 'Расставляю окна и катаю мышь' {
+              for ($k = 0; $k -lt 10; $k++) {
+                Start-Sleep 2
+                Place-Windows
+                $mx = $global:rnd.Next(50, $SW - 50); $my = $global:rnd.Next(50, $SH - 100)
+                Move-Mouse $mx $my 25
+              }
+              # лог и монитор поверх всего
+              Get-Process pwsh -ErrorAction SilentlyContinue | Where-Object { $global:keepPids.Contains($_.Id) -and $_.MainWindowHandle -ne 0 } | ForEach-Object {
+                [void][W]::SetWindowPos($_.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x0043)
+              }
+              Start-Sleep 8
+              Take-Shot 'shot-6-final'
+            }
+
+            Log 'Показ закончен, останавливаю запись' 'OK'
+          }
+          catch {
+            Log "Критическая ошибка: $($_.Exception.Message)" 'FAIL'
+          }
+          finally {
+            # ----------------------------------------------------------
+            #  7. Остановка записи и сборка видео (выполняется всегда)
+            # ----------------------------------------------------------
+            try {
+              if ($global:ff -and -not $global:ff.HasExited) {
+                try { $global:ff.StandardInput.WriteLine('q'); $global:ff.StandardInput.Flush() } catch { }
+                if (-not $global:ff.WaitForExit(45000)) { $global:ff.Kill() }
+              }
+              Get-Process pwsh -ErrorAction SilentlyContinue | Where-Object { $global:keepPids.Contains($_.Id) } | Stop-Process -Force -ErrorAction SilentlyContinue
+              Start-Sleep 2
+
+              if ((Test-Path $raw) -and (Get-Item $raw).Length -gt 100000) {
+                $dur = 0.0
+                try { $dur = [double]::Parse((& $ffprobe -v error -show_entries format=duration -of csv=p=0 $raw | Select-Object -First 1), [Globalization.CultureInfo]::InvariantCulture) } catch { }
+                Log ("Сырая запись: {0:N0} c, {1:N0} МБ" -f $dur, ((Get-Item $raw).Length / 1MB)) 'INFO'
+
+                Log 'Собираю demo-full.mp4 (весь ролик в реальном времени)...' 'RUN'
+                & $ffexe -y -hide_banner -loglevel error -i $raw -c copy -movflags +faststart (Join-Path $OUT 'demo-full.mp4')
+                if (Test-Path (Join-Path $OUT 'demo-full.mp4')) { Log 'demo-full.mp4 готов' 'OK' }
+
+                if ($global:showStart -and $dur -gt ($global:showStart + 2)) {
+                  Log "Собираю demo-timelapse.mp4 (установка x$TIMELAPSE_SPEED, показ в реальном времени)..." 'RUN'
+                  $S = $global:showStart.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)
+                  $fc = "[0:v]split=2[a][b];[a]trim=0:$S,setpts=(PTS-STARTPTS)/$TIMELAPSE_SPEED,fps=$FPS[v1];[b]trim=start=$S,setpts=PTS-STARTPTS,fps=$FPS[v2];[v1][v2]concat=n=2:v=1:a=0[v]"
+                  & $ffexe -y -hide_banner -loglevel error -i $raw -filter_complex $fc -map '[v]' -c:v libx264 -preset veryfast -crf 21 -pix_fmt yuv420p -movflags +faststart (Join-Path $OUT 'demo-timelapse.mp4')
+                  if (Test-Path (Join-Path $OUT 'demo-timelapse.mp4')) { Log 'demo-timelapse.mp4 готов' 'OK' }
+                }
+                Remove-Item $raw -Force -ErrorAction SilentlyContinue
+              } else {
+                Log 'Сырая запись пустая или не создалась' 'FAIL'
+                if ($global:ff) { try { Log ('ffmpeg: ' + $global:ff.StandardError.ReadToEnd()) 'WARN' } catch { } }
+              }
+            } catch { Log "Ошибка при сборке видео: $($_.Exception.Message)" 'FAIL' }
+
+            try {
+              $md = "## Итог`n`n- Установлено: **$($ok.Count)** из $($APPS.Count)`n- Не установилось: $($bad -join ', ')`n`n### Успешно`n$($ok -join ', ')`n"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $md
+            } catch { }
+            Log "Всё. Видео ищи в Artifacts -> demo-video" 'OK'
+          }
+          exit 0
+
       - name: Загружаю артефакты
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: demo-video
           path: |
-            out/demo.mp4
-            out/render.png
-            out/scene.py
+            out/demo-timelapse.mp4
+            out/demo-full.mp4
+            out/*.png
             out/*.log
+            out/scene.py
+            out/hello.py
+          compression-level: 0
           if-no-files-found: warn

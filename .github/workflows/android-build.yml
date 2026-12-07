@@ -1,132 +1,211 @@
-name: Android Build
+# Положи этот файл сюда: .github/workflows/screen-demo.yml
+# Запуск: вкладка Actions -> "Windows Screen Demo" -> Run workflow
+# Результат: Artifacts -> demo-video (mp4 1920x1080, 16:9) + рендер png
 
-# Builds an installable APK from the Godot 4 project on every push to main.
+name: Windows Screen Demo
+
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: android-build-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  GODOT_VERSION: "4.7.2"
-  APK_NAME: neon-endless-runner.apk
-
 jobs:
-  build-apk:
-    name: Build Android APK
-    runs-on: ubuntu-latest
+  demo:
+    runs-on: windows-2022   # у этого образа есть интерактивный рабочий стол
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      OUT: ${{ github.workspace }}\out
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      # ---------------------------------------------------------------
+      - name: "1/8 Подготовка и общие функции"
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:OUT | Out-Null
 
-      - name: Setup Java
-        uses: actions/setup-java@v6
+          # Файл с функциями, подключаем его в каждом шаге
+          @'
+          function Log($m){ Write-Host "✅ [$(Get-Date -Format HH:mm:ss)] $m" }
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public class Win {
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+          }
+          "@
+          function Move-Mouse($x,$y,$steps=40){
+            $p=[System.Windows.Forms.Cursor]::Position
+            for($i=1;$i -le $steps;$i++){
+              [Win]::SetCursorPos([int]($p.X+($x-$p.X)*$i/$steps),[int]($p.Y+($y-$p.Y)*$i/$steps)) | Out-Null
+              Start-Sleep -Milliseconds 15
+            }
+          }
+          function Focus($title){ (New-Object -ComObject WScript.Shell).AppActivate($title) | Out-Null; Start-Sleep -Milliseconds 500 }
+          function Type-Text($t,$delay=25){
+            foreach($ch in $t.ToCharArray()){
+              if($ch -eq "`r"){ continue }
+              if($ch -eq "`n"){ [System.Windows.Forms.SendKeys]::SendWait("{ENTER}") }
+              else { [System.Windows.Forms.SendKeys]::SendWait([regex]::Replace([string]$ch,'[+^%~(){}\[\]]','{$0}')) }
+              Start-Sleep -Milliseconds $delay
+            }
+          }
+          '@ | Set-Content "$env:RUNNER_TEMP\helpers.ps1" -Encoding UTF8
+
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          Log "Рабочая папка: $env:OUT"
+          Log "ОС: $((Get-CimInstance Win32_OperatingSystem).Caption)"
+
+      # ---------------------------------------------------------------
+      - name: "2/8 Ставим ffmpeg, Blender и VS Code"
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          foreach($pkg in "ffmpeg","vscode","blender"){
+            Log "Устанавливаю $pkg ..."
+            choco install $pkg -y --no-progress --limit-output
+            if($LASTEXITCODE -ne 0){ throw "Не удалось установить $pkg" }
+            Log "$pkg установлен"
+          }
+
+      # ---------------------------------------------------------------
+      - name: "3/8 Разрешение экрана 1920x1080"
+        continue-on-error: true   # если драйвер не даст, видео всё равно будет 1920x1080 через масштабирование
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
+          public struct DEVMODE {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName;
+            public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+            public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+            public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency,
+                       dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2,
+                       dmPanningWidth, dmPanningHeight;
+          }
+          public class Res {
+            [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern bool EnumDisplaySettings(string d,int m,ref DEVMODE dm);
+            [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern int ChangeDisplaySettings(ref DEVMODE dm,int f);
+          }
+          "@
+          $dm = New-Object DEVMODE
+          $dm.dmSize = [Runtime.InteropServices.Marshal]::SizeOf($dm)
+          [Res]::EnumDisplaySettings($null,-1,[ref]$dm) | Out-Null
+          Log "Сейчас: $($dm.dmPelsWidth)x$($dm.dmPelsHeight)"
+          $dm.dmPelsWidth = 1920; $dm.dmPelsHeight = 1080; $dm.dmFields = 0x180000
+          $r = [Res]::ChangeDisplaySettings([ref]$dm,0)
+          Start-Sleep 3
+          Add-Type -AssemblyName System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Log "Результат (код $r): $($b.Width)x$($b.Height)"
+
+      # ---------------------------------------------------------------
+      - name: "4/8 Запускаю запись экрана"
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          $ff = "C:\ProgramData\chocolatey\bin\ffmpeg.exe"
+          $args = '-y -f gdigrab -framerate 20 -draw_mouse 1 -i desktop ' +
+                  '-vf "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2" ' +
+                  '-c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p "' + "$env:OUT\raw.mkv" + '"'
+          Start-Process $ff -ArgumentList $args -WindowStyle Hidden -RedirectStandardError "$env:OUT\ffmpeg.log"
+          Start-Sleep 4
+          if(-not (Get-Process ffmpeg -ErrorAction SilentlyContinue)){ Get-Content "$env:OUT\ffmpeg.log"; throw "ffmpeg не запустился" }
+          Log "Запись идёт (ffmpeg работает)"
+
+      # ---------------------------------------------------------------
+      - name: "5/8 Пишу код в блокноте"
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+
+          $code = @'
+          import bpy, math
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          bpy.ops.mesh.primitive_monkey_add(size=2)
+          bpy.ops.object.shade_smooth()
+          bpy.ops.object.light_add(type="SUN", location=(4, -4, 6))
+          bpy.ops.object.camera_add(location=(5, -5, 3), rotation=(math.radians(65), 0, math.radians(45)))
+          bpy.context.scene.camera = bpy.context.object
+          s = bpy.context.scene
+          s.render.engine = "CYCLES"
+          s.cycles.samples = 24
+          s.render.resolution_x = 960
+          s.render.resolution_y = 540
+          s.render.filepath = r"__PNG__"
+          bpy.ops.render.render(write_still=True)
+          '@
+          $png = "$env:OUT\render.png"
+          $code = $code.Replace("__PNG__", $png)
+          # настоящий файл создаём напрямую (надёжнее), а в блокноте показываем набор кода
+          Set-Content "$env:OUT\scene.py" $code -Encoding UTF8
+          Log "scene.py сохранён"
+
+          $np = Start-Process notepad -PassThru
+          Start-Sleep 3
+          Focus "Notepad"
+          Move-Mouse 600 400
+          Type-Text $code 20
+          Log "Код набран в блокноте"
+          Start-Sleep 2
+          Stop-Process -Name notepad -Force -ErrorAction SilentlyContinue
+
+      # ---------------------------------------------------------------
+      - name: "6/8 Открываю код в VS Code"
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          $code = "C:\Program Files\Microsoft VS Code\Code.exe"
+          Start-Process $code -ArgumentList "--new-window `"$env:OUT\scene.py`"","--disable-workspace-trust"
+          Start-Sleep 12
+          Move-Mouse 900 500
+          Log "VS Code открыт со скриптом"
+          Start-Sleep 5
+
+      # ---------------------------------------------------------------
+      - name: "7/8 Рендер в Blender и показ результата"
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          $blender = (Get-ChildItem "C:\Program Files\Blender Foundation" -Recurse -Filter blender.exe | Select-Object -First 1).FullName
+          Log "Blender: $blender"
+
+          # окно с логом рендера, чтобы оно было видно на видео
+          $p = Start-Process pwsh -PassThru -ArgumentList "-NoExit","-Command","& '$blender' -b -P '$env:OUT\scene.py' | Tee-Object '$env:OUT\blender.log'"
+          $t = 0
+          while(-not (Test-Path "$env:OUT\render.png") -and $t -lt 300){ Start-Sleep 5; $t += 5; Log "Рендер идёт... ${t}с" }
+          if(-not (Test-Path "$env:OUT\render.png")){ Get-Content "$env:OUT\blender.log" -ErrorAction SilentlyContinue; throw "Рендер не создался" }
+          Start-Sleep 3
+          Log "Рендер готов"
+
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          Start-Process mspaint "$env:OUT\render.png"
+          Start-Sleep 8
+          Move-Mouse 1000 600
+          Log "Результат показан в Paint"
+          Start-Sleep 5
+
+      # ---------------------------------------------------------------
+      - name: "8/8 Останавливаю запись и собираю mp4 1920x1080"
+        if: always()
+        run: |
+          . "$env:RUNNER_TEMP\helpers.ps1"
+          Stop-Process -Name ffmpeg -Force -ErrorAction SilentlyContinue
+          Start-Sleep 3
+          if(Test-Path "$env:OUT\raw.mkv"){
+            & "C:\ProgramData\chocolatey\bin\ffmpeg.exe" -y -i "$env:OUT\raw.mkv" -c:v libx264 -preset veryfast -crf 20 `
+              -vf "scale=1920:1080,setsar=1" -pix_fmt yuv420p -movflags +faststart "$env:OUT\demo.mp4"
+            Remove-Item "$env:OUT\raw.mkv"
+            Log "Видео готово: $((Get-Item "$env:OUT\demo.mp4").Length / 1MB) МБ"
+          } else { Write-Host "⚠️ raw.mkv не найден" }
+
+      # ---------------------------------------------------------------
+      - name: Загружаю артефакты
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: "platform-tools"
-
-      - name: Resolve Android SDK location
-        run: |
-          # sdkmanager's location tells us which SDK root is on PATH — that is
-          # where all packages (and therefore Godot) must look for them.
-          SM="$(command -v sdkmanager)"
-          SM_REAL="$(realpath "${SM}")"
-          echo "sdkmanager: ${SM} -> ${SM_REAL}"
-          SDK_PATH="$(cd "$(dirname "${SM_REAL}")/../../.." && pwd)"
-          if [ ! -d "${SDK_PATH}/cmdline-tools" ]; then
-            SDK_PATH="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          fi
-          if [ -z "${SDK_PATH}" ] || [ ! -d "${SDK_PATH}" ]; then
-            echo "::error::Unable to resolve the Android SDK path"
-            exit 1
-          fi
-          echo "Android SDK path: ${SDK_PATH}"
-          echo "ANDROID_HOME=${SDK_PATH}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=${SDK_PATH}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_PATH=${SDK_PATH}" >> "$GITHUB_ENV"
-
-      - name: Install Android SDK packages
-        run: |
-          sdkmanager --sdk_root="${ANDROID_SDK_PATH}" --install \
-            "platform-tools" "platforms;android-35" "build-tools;35.0.1"
-          sdkmanager --sdk_root="${ANDROID_SDK_PATH}" --list_installed
-
-      - name: Setup Godot
-        uses: chickensoft-games/setup-godot@v2
-        with:
-          version: ${{ env.GODOT_VERSION }}
-          use-dotnet: false
-          include-templates: true
-
-      - name: Verify Godot installation
-        run: |
-          command -v godot
-          godot --version
-          ls -la "${HOME}/.local/share/godot/export_templates/"
-
-      - name: Generate debug keystore
-        run: |
-          mkdir -p "${HOME}/.android"
-          keytool -genkeypair \
-            -keystore "${HOME}/.android/debug.keystore" \
-            -storepass android -keypass android \
-            -alias androiddebugkey \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-          keytool -list -keystore "${HOME}/.android/debug.keystore" \
-            -storepass android -alias androiddebugkey | head -n 5
-
-      - name: Configure Godot editor settings
-        run: |
-          mkdir -p "${HOME}/.config/godot"
-          cat > "${HOME}/.config/godot/editor_settings-4.tres" <<EOF
-          [gd_resource type="EditorSettings" format=3]
-
-          [resource]
-          export/android/android_sdk_path = "${ANDROID_SDK_PATH}"
-          export/android/java_sdk_path = "${JAVA_HOME}"
-          export/android/debug_keystore = "${HOME}/.android/debug.keystore"
-          export/android/debug_keystore_user = "androiddebugkey"
-          export/android/debug_keystore_password = "android"
-          EOF
-          echo "--- editor_settings-4.tres ---"
-          cat "${HOME}/.config/godot/editor_settings-4.tres"
-
-      - name: Import project resources
-        run: |
-          godot --headless --import || godot --headless --editor --quit
-
-      - name: Smoke test (headless)
-        run: godot --headless --quit-after 60
-
-      - name: Export APK
-        env:
-          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: /home/runner/.android/debug.keystore
-          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
-          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
-        run: |
-          mkdir -p build
-          godot --headless --export-debug "Android" "build/${APK_NAME}"
-          ls -lh build/
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: NeonEndlessRunner-APK
-          path: build/*.apk
-          if-no-files-found: error
-          retention-days: 30
+          name: demo-video
+          path: |
+            out/demo.mp4
+            out/render.png
+            out/scene.py
+            out/*.log
+          if-no-files-found: warn
